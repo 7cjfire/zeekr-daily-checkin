@@ -83,6 +83,15 @@ def load_config():
         if os.environ.get(env_key):
             conf[env_key] = os.environ[env_key]
 
+    # 3. 清洗 Token/BarkKey：去除复制粘贴易带入的换行符与空白，并规范 Bearer 前缀
+    #    (从聊天框/网页复制到 GitHub Secret 时，"Bearer" 与 JWT 之间常被折行符拆断，导致请求头非法、任务静默失败)
+    for key in ("ZEEKR_TOKEN", "BARK_KEY"):
+        if conf.get(key):
+            conf[key] = "".join(str(conf[key]).split())
+    if conf.get("ZEEKR_TOKEN"):
+        t = conf["ZEEKR_TOKEN"]
+        conf["ZEEKR_TOKEN"] = "Bearer " + (t[6:] if t.lower().startswith("bearer") else t)
+
     return conf
 
 def get_state_file_path(conf):
