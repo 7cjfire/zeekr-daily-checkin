@@ -200,6 +200,105 @@ def send_bark(conf, title, body, avatar_url=""):
     except Exception as e:
         print(f"  ❌ Bark 推送失败: {e}")
 
+def claim_uncollected_rewards(conf, token, account_id, bark_lines):
+    """检索并领取待领权益：能量球 → 极值球 → 碎片。
+
+    对齐极氪 App 实际行为（参照社区维护的 zeekr-checkin 2026-12 版实现，实测可用）：
+    - 能量球/极值球用 {"energyIds": [球id]} 逐个领取（旧版传 accountId 是无效参数，领取必然失败）
+    - 顺序不能反：能量球入账会推进「减碳」任务进而生成新碎片
+    - 奖励是异步入账的（任务完成后 1~3 分钟才出现在待领列表），第一轮后等 90 秒补领一轮
+    - batchApply 外层 000000 不代表单项成功，必须逐项核对 success 字段
+    - 任何失败都写进日志与 Bark 推送，不再静默吞掉
+    返回 (碳积分总额, 极值积分, 已领清单, 失败清单)
+    """
+    total_val = 0
+    integral_val = 0
+    claimed_items = []
+    failed_items = []
+
+    def fail_reason(resp):
+        if not isinstance(resp, dict):
+            return str(resp)[:160]
+        return str(resp.get("msg") or resp.get("message") or resp.get("code") or resp)[:160]
+
+    for round_no in (1, 2):
+        if round_no == 2:
+            print("  ⏳ 奖励异步入账（1~3 分钟），等待 90 秒后补领一轮...")
+            time.sleep(90)
+        res = api_call(conf, token, "/zeekrlife-mp-val/v1/carEnergy/getUncollectedBallsPageNew", "POST",
+                       {"accountId": account_id})
+        if res.get("code") != "000000":
+            msg = f"❌ 检索待领权益失败: {fail_reason(res)}"
+            print(f"  {msg}")
+            bark_lines.append(msg)
+            return total_val, integral_val, claimed_items, failed_items
+
+        data = res.get("data") or {}
+        total_val = data.get("totalVal", 0)
+        integral_val = data.get("integralTotalVal", 0)
+        items = data.get("uncollectedVal") or []
+        if round_no == 1:
+            print(f"  当前碳积分总额: {total_val}, 极值积分: {integral_val}, 待领数量: {len(items)}")
+
+        walk_list = [it for it in items if it.get("valDefineCode") == "CARBON_VALUE"]
+        integral_list = [it for it in items if it.get("valDefineCode") == "ZEEKR_VALUE"]
+        debris_list = [it for it in items
+                       if it.get("valDefineCode") == "DEBRIS" or it.get("eventCode") == "medal_compose_easy_draw"]
+
+        # 1) 能量球：逐个领取，参数 energyIds
+        for it in walk_list:
+            val = it.get("val") or 0
+            r = api_call(conf, token, "/zeekrlife-mp-val/v1/carEnergy/collectedAllEnergy", "POST",
+                         {"energyIds": [it.get("id")]})
+            if r.get("code") == "000000":
+                claimed_items.append(f"能量球 +{val}g")
+                print(f"  ♻️ 能量球已领: +{val}g")
+            else:
+                failed_items.append(f"能量球 +{val}g: {fail_reason(r)}")
+                print(f"  ❌ 能量球领取失败 (+{val}g): {fail_reason(r)}")
+            time.sleep(random.uniform(0.8, 1.5))
+
+        # 2) 极值球：逐个领取，参数 energyIds
+        for it in integral_list:
+            val = it.get("val") or 0
+            r = api_call(conf, token, "/zeekrlife-mp-val/v1/carEnergy/collectIntegralZeekrBalls", "POST",
+                         {"energyIds": [it.get("id")]})
+            if r.get("code") == "000000":
+                claimed_items.append(f"极值 +{val}")
+                print(f"  🏆 极值已领: +{val}")
+            else:
+                failed_items.append(f"极值 +{val}: {fail_reason(r)}")
+                print(f"  ❌ 极值领取失败 (+{val}): {fail_reason(r)}")
+            time.sleep(random.uniform(0.8, 1.5))
+
+        # 3) 碎片：批量提交，但逐项核对 success（外层成功不代表单项成功）
+        if debris_list:
+            apply_cmds = [{
+                "record": d.get("eventCode") or "medal_compose_easy_draw",
+                "payContent": {"bubbleAssetsId": str(d.get("id"))},
+                "applyExt": {"origin": d.get("sourceId") or "阅读文章"},
+            } for d in debris_list]
+            r = api_call(conf, token, "/zeekrlife-mp-mkt/toc/v1/apply/batchApply", "POST",
+                         {"applyCmdList": apply_cmds})
+            if r.get("code") == "000000":
+                for i, res_item in enumerate(r.get("data") or []):
+                    if not isinstance(res_item, dict):
+                        failed_items.append(f"碎片#{i + 1}: 响应格式异常")
+                        print(f"  ❌ 碎片#{i + 1} 领取响应异常")
+                        continue
+                    mat_name = ((res_item.get("invoice") or {}).get("materialSnapshot") or {}).get("name") or "碎片"
+                    if res_item.get("success") is True:
+                        claimed_items.append(f"碎片({mat_name})")
+                        print(f"  🎉 成功领取: {mat_name}")
+                    else:
+                        failed_items.append(f"碎片({mat_name}): {fail_reason(res_item)}")
+                        print(f"  ❌ 碎片领取失败 ({mat_name}): {fail_reason(res_item)}")
+            else:
+                failed_items.append(f"碎片批量: {fail_reason(r)}")
+                print(f"  ❌ 碎片批量领取失败: {fail_reason(r)}")
+
+    return total_val, integral_val, claimed_items, failed_items
+
 def run_checkin_tasks(conf, slot_desc="即时触发"):
     start_time = time.strftime("%Y-%m-%d %H:%M:%S")
     print(f"\n==========================================")
@@ -288,58 +387,19 @@ def run_checkin_tasks(conf, slot_desc="即时触发"):
 
     time.sleep(random.uniform(2.5, 4.0))
 
-    # 3. 检索并领取未领取权益 (碎片, 能量球, 极值球)
+    # 3. 检索并领取未领取权益 (能量球, 极值球, 碎片)
     print("[3/4] 检索并领取未领取权益...")
-    uncollected_res = api_call(conf, token, "/zeekrlife-mp-val/v1/carEnergy/getUncollectedBallsPageNew", "POST", {
-        "accountId": account_id
-    })
-    total_val = 0
-    integral_val = 0
-    if uncollected_res.get("code") == "000000":
-        data = uncollected_res.get("data", {})
-        total_val = data.get("totalVal", 0)
-        integral_val = data.get("integralTotalVal", 0)
-        items = data.get("uncollectedVal") or []
-        print(f"  当前碳积分总额: {total_val}, 极值积分: {integral_val}, 待领数量: {len(items)}")
-
-        claimed_items = []
-        debris_list = []
-        for it in items:
-            val_type = it.get("valDefineCode")
-            if val_type == "DEBRIS" or it.get("eventCode") == "medal_compose_easy_draw":
-                debris_list.append(it)
-            elif val_type == "CARBON_VALUE":
-                r = api_call(conf, token, "/zeekrlife-mp-val/v1/carEnergy/collectedAllEnergy", "POST", {"accountId": account_id})
-                if r.get("code") == "000000":
-                    claimed_items.append("步行碳积分")
-            elif val_type == "ZEEKR_VALUE":
-                r = api_call(conf, token, "/zeekrlife-mp-val/v1/carEnergy/collectIntegralZeekrBalls", "POST", {"accountId": account_id})
-                if r.get("code") == "000000":
-                    claimed_items.append("极值能量球")
-
-        if debris_list:
-            apply_cmds = [{
-                "record": d.get("eventCode", "medal_compose_easy_draw"),
-                "payContent": {"bubbleAssetsId": str(d.get("id"))},
-                "applyExt": {"origin": d.get("sourceId", "阅读文章")}
-            } for d in debris_list]
-            r = api_call(conf, token, "/zeekrlife-mp-mkt/toc/v1/apply/batchApply", "POST", {"applyCmdList": apply_cmds})
-            if r.get("code") == "000000":
-                res_list = r.get("data") or []
-                for res_item in res_list:
-                    mat_name = res_item.get("invoice", {}).get("materialSnapshot", {}).get("name", "碎片")
-                    claimed_items.append(f"碎片 ({mat_name})")
-                    print(f"  🎉 成功领取: {mat_name}")
-
-        if claimed_items:
-            claimed_str = ", ".join(claimed_items)
-            print(f"  ✅ 领取完成: {claimed_str}")
-            bark_lines.append(f"🎁 领取权益: {claimed_str}")
-        else:
-            print("  ℹ️ 暂无待领取的碎片或能量球")
-            bark_lines.append("🎁 领取权益: 暂无待领球/碎片")
+    total_val, integral_val, claimed_items, failed_items = claim_uncollected_rewards(conf, token, account_id, bark_lines)
+    if claimed_items:
+        claimed_str = ", ".join(claimed_items)
+        print(f"  ✅ 领取完成: {claimed_str}")
+        bark_lines.append(f"🎁 领取权益: {claimed_str}")
     else:
-        print(f"  ❌ 检索待领权益失败: {uncollected_res.get('msg')}")
+        print("  ℹ️ 本轮没有可领取的权益")
+        bark_lines.append("🎁 领取权益: 暂无")
+    if failed_items:
+        print(f"  ⚠️ {len(failed_items)} 项领取失败: {'; '.join(failed_items[:5])}")
+        bark_lines.append(f"⚠️ 领取失败 {len(failed_items)} 项: {'; '.join(failed_items[:5])}")
 
     bark_lines.append(f"📊 账户资产: 碳积分 {total_val} | 极值 {integral_val}")
     bark_lines.append(f"⏰ 执行时间: {time.strftime('%H:%M:%S')} ({slot_desc})")
