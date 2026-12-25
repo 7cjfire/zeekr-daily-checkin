@@ -10,6 +10,9 @@
 checkin_state.json
 *.log
 
+# 登录流程自动生成的临时 Token 备份（同步成功后会删除；严禁提交）
+.zeekr_token*
+
 # Python 缓存
 __pycache__/
 *.py[cod]

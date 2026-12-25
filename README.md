@@ -30,22 +30,26 @@
 5. 点开搜索到的任意一个请求，查看 **请求头 (Request Headers)**。
 6. 找到 `Authorization` 字段，完整复制其内容（格式为 `Bearer eyJhbGciOi...` 这一长串）。
 
-### 1.5 免抓包方式：手机号 + 短信验证码登录
+### 1.5 免抓包方式：手机号 + 短信验证码登录（自动写入 GitHub Secret）
 
-不想抓包的话，直接用仓库里的 `src/login.py`（纯标准库，需要本机 Python 3）：
+不想抓包、也不想手动复制 Token 的话，直接跑 `src/login.py`（需要本机 Python 3 + 已登录 GitHub 的 git 凭据）：
 
 ```sh
-python3 src/login.py
+python3 src/login.py --suffix 1            # 写入 7cjfire/zeekr-daily-checkin-1
+python3 src/login.py --suffix 2689 --run   # 写入 -2689，并顺手触发一次 Actions 运行
 ```
 
-按提示输入手机号 → 输入收到的极氪短信验证码 → 终端会打印出完整的 `Bearer ...` Token。
+流程：输入手机号 → 输入极氪短信验证码 → 自动登录拿到 Token → **自动写入 `zeekr-daily-checkin-<尾号>` 仓库的 Secret `ZEEKR_TOKEN`**（可选 `--bark-key` 一并写 `BARK_KEY`）→ 触发或等待定时运行。
 
-- 登录走极氪**微信小程序身份**（`toc_mini_zeekrlife`），与 App 并存，不会把手机上的极氪 App 顶下线；
-- Token 有效期约 1 年；`checkin.py` 会自动识别 Token 的签发平台并切换对应请求头，无需额外配置；
-- 直接把这个 Token 填进 GitHub Secret `ZEEKR_TOKEN`（换行/空白会被自动清洗）。
-- 也可加 `--phone 13800138000` 预先填手机号，`--out token.txt` 把 Token 写入文件（注意保密，别提交到 Git）。
+- **按尾号放置**：仓库名为 `<你的GitHub账号>/zeekr-daily-checkin-<尾号>`；不传 `--suffix` 时会提示输入（直接回车用手机尾号 4 位）。
+- **目标仓库不存在时自动创建**：在账号下新建同名仓库并把当前本地代码推上去（GitHub 不允许把自己账号的仓库再 fork 回同一账号，所以是内容一致的独立副本，不是 fork 关系）。
+- **GitHub 凭据**：优先环境变量 `GH_TOKEN`，否则自动读取 Windows 凭据管理器（即平时 `git push` 的登录态）；没有再读 `~/.git-credentials` / `gh` 配置。
+- **Token 备份**：登录成功后先临时写到仓库目录 `.zeekr_token_<尾号>.txt`（已 gitignore），写入成功自动删除；失败时保留并提示路径，可用 `src/sync_github.py` 重试。
+- 其他参数：`--bark-key`（写 BARK_KEY）、`--run`（写完后触发 Actions）、`--show-token`（仍显示完整 Token）、`--no-github`（只本地取 Token）、`--out token.txt`（另存文件）。
+- 已有 Token 想单独同步：`python3 src/sync_github.py --suffix 1 --token-file .zeekr_token_1.txt`（也可交互粘贴；默认先调只读接口校验 Token 有效）。
+- 登录走极氪**微信小程序身份**（`toc_mini_zeekrlife`），与 App 并存，不会把手机上的极氪 App 顶下线；Token 有效期约 1 年，`checkin.py` 会自动识别签发平台并切换请求头。
 
-> ⚠️ Token 相当于账号密码，请勿发到群聊、截图或提交到 Git。
+> ⚠️ Token 相当于账号密码，请勿发到群聊、截图或提交到 Git；自动化产生的 `.zeekr_token_*` 临时文件已加入 `.gitignore`。
 
 ### 2. 获取 iOS Bark Key
 1. 在 iPhone 上的 App Store 下载安装 **Bark**（免费无广告）。

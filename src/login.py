@@ -11,12 +11,15 @@
 accountLoginInfoDTO.platform 自动切换成小程序请求头（mp-val 要求身份与 Token 同源）。
 
 用法（在仓库根目录执行）：
-    python src/login.py                    # 交互式：填手机号 → 收短信 → 填验证码 → 打印 Token
+    python src/login.py --suffix 1                  # 填手机号 → 收短信 → 填验证码 → 自动写入 zeekr-daily-checkin-1 的 Secret
+    python src/login.py --suffix 2689 --run         # 写完 Secret 后顺手触发一次 GitHub Actions 运行
     python src/login.py --phone 13800138000
-    python src/login.py --out token.txt    # 顺便把 Token 写入文件（注意保密，别提交到 Git）
+    python src/login.py --no-github                 # 只在本地取 Token 并打印，不写 GitHub
 
-拿到 Token 后：GitHub 仓库 → Settings → Secrets and variables → Actions →
-更新 ZEEKR_TOKEN，整行粘贴（含 Bearer 前缀；脚本会自动清洗换行/空白）。
+自动写入流程（默认开启）：
+  手机号 → 目标仓库尾号 → 准备仓库（不存在则自动创建并把本地代码推上去）
+  → 发短信 → 输入验证码 → 登录 → 备份 Token → 写入 ZEEKR_TOKEN（可选 BARK_KEY）Secret → 清理备份。
+拿到 Token 后也可用 `python src/sync_github.py --suffix <尾号> --token-file <文件>` 手动同步。
 
 实现思路参考 MIT 协议开源项目 yixunwl/zeekr-checkin-panel 的 zeekr/auth.py 与 zeekr/rsa.py。
 """
@@ -35,6 +38,7 @@ import urllib.error
 import urllib.request
 
 import checkin  # 同目录：复用签名常量、小程序 UA 与 Token 解析
+import github_sync  # 同目录：自动写入 GitHub 仓库 Secret
 
 BASE_URL = checkin.BASE_URL
 SMS_PATH = "/zeekrlife-app-user/v1/user/pub/sms/authCode"
@@ -307,16 +311,51 @@ def token_expiry(token):
     return ""
 
 
+def token_backup_path(suffix, repo_dir=None):
+    repo_dir = repo_dir or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(repo_dir, f".zeekr_token_{github_sync.normalize_suffix(suffix)}.txt")
+
+
+def save_token_backup(suffix, token, repo_dir=None):
+    """登录成功后先落盘备份 Token，避免同步/死机导致 Token 丢失；同步成功后删除。"""
+    path = token_backup_path(suffix, repo_dir)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(token + "\n")
+        try:
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
+        return path
+    except Exception as e:  # noqa: BLE001
+        print(f"  ⚠️ 保存本地 Token 备份失败: {e}")
+        return ""
+
+
+def remove_token_backup(path):
+    try:
+        if path and os.path.exists(path):
+            os.remove(path)
+    except Exception:
+        pass
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="极氪 Token 获取：手机号 + 短信验证码登录（不用抓包）"
+        description="极氪 Token 获取：手机号 + 短信验证码登录，并自动写入 GitHub 仓库 Secret"
     )
     parser.add_argument("--phone", help="手机号（11 位大陆号码；不填则交互输入）")
     parser.add_argument("--out", help="把得到的 Token 写入指定文件（可选，注意保密）")
+    parser.add_argument("--suffix", help="目标仓库尾号（如 1 / 2689 → zeekr-daily-checkin-<尾号>）；不填则登录前提示输入")
+    parser.add_argument("--bark-key", default=os.environ.get("BARK_KEY", ""), help="可选的 Bark Key，一并写入目标仓库 Secret（也可用环境变量 BARK_KEY）")
+    parser.add_argument("--run", action="store_true", help="写入 Secret 后触发一次 GitHub Actions 手动运行")
+    parser.add_argument("--show-token", action="store_true", help="在终端显示完整 Token（默认自动同步成功后不显示）")
+    parser.add_argument("--no-github", action="store_true", help="只在本地获取 Token，不自动写入 GitHub")
+    parser.add_argument("--github-owner", default="", help="GitHub 账号（默认自动取当前登录账号）")
     args = parser.parse_args(argv)
 
     print("=" * 56)
-    print("极氪 Token 获取（手机号 + 短信验证码，微信小程序身份）")
+    print("极氪 Token 获取（手机号 + 短信验证码；自动写入 GitHub Secret）")
     print("=" * 56)
 
     raw_phone = args.phone or input("手机号（11 位）: ").strip()
@@ -325,6 +364,40 @@ def main(argv=None):
         print("❌ 手机号格式不对，请填 11 位大陆手机号（例如 13800138000）")
         return 1
     print(f"手机号: {phone}（区域码 {region}）")
+
+    use_github = not args.no_github
+    github_token = owner = suffix = repo_name = ""
+    repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    if use_github:
+        print("\n[准备] GitHub 自动写入...")
+        try:
+            github_token = github_sync.get_github_token()
+            owner = args.github_owner.strip() or github_sync.resolve_owner(github_token)
+        except Exception as e:  # noqa: BLE001
+            print("❌ 无法使用 GitHub 自动写入: " + str(e))
+            print("   可先 `git push` 登录 GitHub，或设置环境变量 GH_TOKEN（需要 repo 权限）；也可以加 --no-github 只本地取 Token。")
+            return 1
+        default_suffix = phone[-4:]
+        raw_suffix = args.suffix if args.suffix else input(
+            f"目标仓库尾号（如 1 或 2689，对应 zeekr-daily-checkin-<尾号>；直接回车用手机尾号 {default_suffix}）: "
+        ).strip()
+        if not raw_suffix:
+            raw_suffix = default_suffix
+        try:
+            suffix = github_sync.normalize_suffix(raw_suffix)
+        except Exception as e:  # noqa: BLE001
+            print("❌ 尾号格式不对: " + str(e))
+            return 1
+        repo_name = github_sync.repo_name_for(suffix)
+        print(f"目标仓库: {owner}/{repo_name}")
+        try:
+            created = github_sync.ensure_repo(github_token, owner, repo_name, repo_dir)
+        except Exception as e:  # noqa: BLE001
+            print("❌ 准备目标仓库失败: " + str(e))
+            print("   请确认本地仓库有提交并已 push；也可以加 --no-github 只本地取 Token。")
+            return 1
+        print("  🆕 已自动创建仓库并推送当前代码" if created else "  ✅ 目标仓库已存在")
 
     print("\n[1/3] 发送短信验证码...")
     sms = send_sms(phone, region=region)
@@ -357,21 +430,66 @@ def main(argv=None):
     if chk["ok"]:
         print("✅ " + chk["msg"] + (f"（昵称: {chk['nickname']}）" if chk.get("nickname") else ""))
     else:
-        print("⚠️ 自检未通过: " + chk["msg"] + "（Token 仍可能可用，可稍后手动 Run workflow 验证）")
+        print("⚠️ 自检未通过: " + chk["msg"] + "（Token 仍可能可用，继续尝试写入）")
 
-    print("\n" + "=" * 56)
-    print("Token（整行复制，包含 Bearer 前缀）：")
-    print(token)
-    print("=" * 56)
-    print("下一步：GitHub 仓库 → Settings → Secrets and variables → Actions →")
-    print("       更新 ZEEKR_TOKEN，整行粘贴（脚本会自动清洗换行/空白）→ 手动 Run 一次验证。")
-    print("⚠️ 安全提示：Token 相当于账号密码，有效期约 1 年。不要发到群聊、截图或提交到 Git。")
+    backup_path = ""
+    if use_github:
+        # 先落盘备份：同步过程中程序异常/电脑死机也不会丢 Token
+        backup_path = save_token_backup(suffix, token)
+        if backup_path:
+            print(f"  💾 已临时备份 Token 到: {backup_path}")
+        print(f"\n[GitHub] 写入 {owner}/{repo_name} 的 Secrets...")
+        try:
+            sync_res = github_sync.sync_account(
+                suffix, token, bark_key=args.bark_key or "",
+                github_token=github_token, owner=owner, local_repo_dir=repo_dir,
+                run_workflow=args.run,
+            )
+        except Exception as e:  # noqa: BLE001
+            print("❌ 写入 GitHub 失败: " + str(e))
+            if backup_path:
+                print(f"   Token 已保留在本地备份: {backup_path}")
+                print(f"   稍后可重试: python src/sync_github.py --suffix {suffix} --token-file \"{backup_path}\"")
+            if args.show_token:
+                print("Token（仅本次显示）：")
+                print(token)
+            return 1
+        remove_token_backup(backup_path)
+        print(f"✅ 已写入 GitHub Secrets: {', '.join(sync_res.get('secrets', []))} @ {owner}/{repo_name}")
+        if sync_res.get("created"):
+            print("   （目标仓库为本次自动创建）")
+        print(f"   仓库: {sync_res.get('url')}")
+        if args.bark_key:
+            print("   已一并写入 BARK_KEY")
+        else:
+            print("   未提供 Bark Key；如需推送，可稍后在仓库 Secrets 里添加 BARK_KEY，或下次加 --bark-key")
+        dispatch = sync_res.get("dispatch")
+        if dispatch:
+            if dispatch.get("ok"):
+                print("   🚀 已触发一次 GitHub Actions 手动运行（约 3~9 分钟完成）")
+            else:
+                print(f"   ⚠️ 触发运行失败: {dispatch.get('msg') or dispatch.get('status')}")
+        print("\n" + "=" * 56)
+        if args.show_token:
+            print("Token（整行）：")
+            print(token)
+        else:
+            print("Token 已写入 GitHub Secret（出于安全默认不显示完整 Token；需要显示请加 --show-token）")
+        print("=" * 56)
+    else:
+        print("\n" + "=" * 56)
+        print("Token（整行复制，包含 Bearer 前缀）：")
+        print(token)
+        print("=" * 56)
+        print("未启用 GitHub 自动写入（--no-github）。如需自动写入：python src/sync_github.py --suffix <尾号> --token-file <文件>")
+        print("或重新执行 python src/login.py --suffix <尾号>。")
 
     if args.out:
         out_path = os.path.abspath(args.out)
         with open(out_path, "w", encoding="utf-8") as f:
             f.write(token + "\n")
         print(f"已写入文件: {out_path}（请妥善保管，不要提交到 Git）")
+    print("⚠️ 安全提示：Token 相当于账号密码，有效期约 1 年。不要发到群聊、截图或提交到 Git。")
     return 0
 
 
