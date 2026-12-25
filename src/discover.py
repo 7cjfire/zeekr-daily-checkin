@@ -24,15 +24,26 @@ import time
 
 import checkin
 
+USER_PAGE_PATH = "/zeekrlife-mp-integral/v2/integral/userPage"
+TASK_FLOW_PATH = "/zeekrlife-mp-mkt/toc/v1/taskFlow/page"
+TASK_REACH_PATH = "/zeekrlife-mp-mkt/toc/v1/taskProgress/taskProgressReachMsg"
+RULE_TEXT_PATH = "/zeekrlife-mp-integral/v1/integral/open/ruleText"
+
 # 候选只读接口（来自 App 路由清单；是否可用/参数以实际返回为准；均只读）
 READ_ONLY_PROBES = [
     {"label": "活动列表", "path": "/zeekrlife-bbs-theme/v1/activity/pub/list", "method": "POST", "payload": {}},
     {"label": "活动选项/筛选", "path": "/zeekrlife-bbs-theme/v1/activity/pub/choiceList", "method": "POST", "payload": {}},
     {"label": "我的活动", "path": "/zeekrlife-bbs-theme/v1/activity/queryMyActivityListV4", "method": "POST", "payload": {}},
-    {"label": "极分页(userPage)", "path": "/zeekrlife-mp-integral/v2/integral/userPage", "method": "GET", "payload": None},
-    {"label": "极值页(zeekr/page)", "path": "/zeekrlife-mp-integral/v1/zeekr/page", "method": "GET", "payload": None},
+    {"label": "极分页(userPage)", "path": USER_PAGE_PATH, "method": "GET", "payload": None},
+    {"label": "极值页(zeekr/page)", "path": "/zeekrlife-mp-integral/v1/zeekr/page", "method": "POST", "payload": {}},
     {"label": "极值任务", "path": "/zeekrlife-mp-integral/v1/zeekr/account/task", "method": "POST", "payload": {}},
     {"label": "社区积分", "path": "/zeekrlife-bbs-theme/v1/integral/total", "method": "GET", "payload": None},
+    {"label": "发帖任务记录", "path": TASK_FLOW_PATH, "method": "POST",
+     "payload": {"activityRecord": "control_opinion_one", "optional": {"fetchStatisticsInfo": True, "fetchTaskTemplate": True},
+                 "current": 1, "size": 20, "orders": [{"column": "expiredTime", "asc": False}]}},
+    {"label": "发帖任务进度", "path": TASK_REACH_PATH, "method": "POST",
+     "payload": {"activityRecord": "control_opinion_one", "optional": {"fetchStatisticsInfo": True}, "current": 1, "size": 20}},
+    {"label": "积分规则文本", "path": RULE_TEXT_PATH, "method": "POST", "payload": {}},
 ]
 
 
@@ -127,6 +138,26 @@ def collect_official_detail(conf, token, kind, month=None):
     }
 
 
+def collect_integral_tasks(conf, token):
+    """读取极分账户页（userPage）：余额 + dailyIntegralTaskList 等任务列表 + 规则链接。"""
+    res = checkin.api_call(conf, token, USER_PAGE_PATH, "GET", None)
+    if str(res.get("code")) != "000000":
+        raise RuntimeError(res.get("msg") or res.get("code") or "userPage 查询失败")
+    data = res.get("data") or {}
+    lists = []
+    for key, value in data.items():
+        if isinstance(value, list) and any(isinstance(x, dict) for x in value):
+            lists.append({"key": key, "items": [x for x in value if isinstance(x, dict)]})
+    return {
+        "raw": data,
+        "lists": lists,
+        "balance": data.get("integralValue"),
+        "last": data.get("lastIntegralValue"),
+        "limitRuleLinkUrl": data.get("limitRuleLinkUrl"),
+        "linkUrl": data.get("linkUrl"),
+    }
+
+
 def probe_readonly(conf, token):
     """探测候选只读接口；单个失败不影响其他。返回 [{label,path,method,code,msg,preview,ok}]。"""
     results = []
@@ -218,32 +249,64 @@ def build_report(conf, token, raw=False):
         lines.append("  （空）")
     lines.append("")
 
-    # 2) 极分明细
+    # 2) 极分账户/极分任务
+    lines.append("[2] 极分账户 & 极分任务（v2/integral/userPage）")
+    try:
+        integral = collect_integral_tasks(conf, token)
+    except checkin.AuthError as e:
+        integral = None
+        lines.append(f"  ❌ 认证失败: {e}")
+    except Exception as e:  # noqa: BLE001
+        integral = None
+        lines.append(f"  ❌ 查询失败: {type(e).__name__}: {e}")
+    if integral is not None:
+        lines.append(f"  当前极分余额: {integral['balance']} | 即将过期/上一笔: {integral['last']}")
+        if integral.get("linkUrl"):
+            lines.append(f"  积分说明: {integral['linkUrl']}")
+        if integral.get("limitRuleLinkUrl"):
+            lines.append(f"  发帖任务规则/记录页: {integral['limitRuleLinkUrl']}")
+        for lst in integral["lists"]:
+            lines.append(f"  {lst['key']}（{len(lst['items'])} 项）:")
+            for item in lst["items"]:
+                fields = []
+                for k in ("id", "ruleName", "name", "taskName", "rewardValue", "status", "showSort", "subTitle"):
+                    if k in item and item[k] not in (None, ""):
+                        fields.append(f"{k}={item[k]}")
+                lines.append("    - " + " | ".join(fields))
+                extra = {k: v for k, v in item.items() if k not in ("id", "ruleName", "name", "taskName", "rewardValue", "status", "showSort", "subTitle")}
+                if extra:
+                    lines.append("      " + _preview(extra, 500))
+        other_keys = [k for k in integral["raw"].keys() if k not in ("integralValue", "lastIntegralValue", "linkUrl", "limitRuleLinkUrl")]
+        if other_keys:
+            lines.append("  其他字段: " + _preview({k: integral["raw"].get(k) for k in other_keys}, 500))
+    lines.append("")
+
+    # 3) 极分明细
     try:
         points_detail = collect_official_detail(conf, token, "points", month)
         points_err = None
     except Exception as e:  # noqa: BLE001
         points_detail = None
         points_err = f"{type(e).__name__}: {e}"
-    _print_detail(lines, f"[2] 本月极分明细（官方，{month}）", points_detail)
+    _print_detail(lines, f"[3] 本月极分明细（官方，{month}）", points_detail)
     if points_err:
         lines.append(f"  查询失败: {points_err}")
         lines.append("")
 
-    # 3) 极值明细
+    # 4) 极值明细
     try:
         extreme_detail = collect_official_detail(conf, token, "extreme", month)
         extreme_err = None
     except Exception as e:  # noqa: BLE001
         extreme_detail = None
         extreme_err = f"{type(e).__name__}: {e}"
-    _print_detail(lines, f"[3] 本月极值明细（官方，{month}）", extreme_detail)
+    _print_detail(lines, f"[4] 本月极值明细（官方，{month}）", extreme_detail)
     if extreme_err:
         lines.append(f"  查询失败: {extreme_err}")
         lines.append("")
 
-    # 4) 只读接口探测
-    lines.append("[4] 只读接口探测（活动/积分候选；仅查询，不执行任何报名/领取/发帖）")
+    # 5) 只读接口探测
+    lines.append("[5] 只读接口探测（活动/积分/发帖任务候选；仅查询，不执行任何报名/领取/发帖）")
     probes = probe_readonly(conf, token)
     for p in probes:
         status = "OK" if p["ok"] else "FAIL"
@@ -253,7 +316,7 @@ def build_report(conf, token, raw=False):
             lines.append(f"      data: {p['preview']}")
     lines.append("")
 
-    lines.append("[5] 说明")
+    lines.append("[6] 说明")
     lines.append("  · 以上全部为只读查询；未调用报名(sign)/领取(claim/collect/apply)/发帖(submit)/删除(delete)等接口。")
     lines.append("  · 极值(KR, zeekrValue) 与 极分(integralValue) 是两套独立账本，本报告分开展示。")
     lines.append("  · 若某活动接口返回 400/参数缺失：需在 App 打开对应页面抓包，拿到真实 URL 与请求体后再接入。")
