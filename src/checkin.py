@@ -2,11 +2,12 @@
 # -*- coding: utf-8 -*-
 """
 极氪 App 每日日常任务与权益助手 (Zeekr Daily Checkin)
-- 每日自动签到 (成长值 / 极分)
+- 每日自动签到 (成长值)
 - 自动步数上报 (完成「步行3000步」任务)
 - 自动阅读每日指定文章 (获取免费碎片)
 - 自动完成每周点赞帖子任务 (广场挑帖 / 复查 / 文章兜底)
 - 自动检索并领取未领取权益 (能量球、极值球、碎片、七日连签奖励)
+- 官方月度明细：极值（KR）与极分（积分）是两个独立体系，分开查询、分开显示
 - Token 到期提醒；鉴权失效(000009/401/403)时红叉退出 + Bark 告警
 - 拟人化随机波动与早中晚三时段智能决策
 - 支持 iOS Bark 实时推送 (卡片富文本 + 专属车标图标)
@@ -46,6 +47,9 @@ SEVEN_DAY_SCENE = "SIGN_CONTINUOUS_7_LOTTERY"
 SEVEN_DAY_RECORD = "zgreen_7day_activity"
 TASK_WALK_NAME = "步行3000步"
 TASK_PRAISE_NAME = "每周点赞帖子"
+# 官方月度账本：极值(KR) 与 极分 是两个独立体系，接口、字段都不同，不能混在一起统计
+OFFICIAL_EXTREME_PATH = "/zeekrlife-mp-integral/v1/zeekr/toc/account/zgreen/zeekr/details"
+OFFICIAL_POINTS_PATH = "/zeekrlife-mp-integral/v2/integral/toc/zgreen/detail"
 
 # 拟人节奏配置：每项为 (最小秒, 最大秒)。PACE=human 默认；fast 快速/调试；off 不等待。
 # 说明：真实用户不会在几秒内连点完所有任务，这里按「打开页面→浏览→停留→操作」的节奏拉开间隔。
@@ -393,7 +397,7 @@ def api_call(conf, token, path, method="POST", payload=None):
 # ---------------- 步数 / 任务 / 每周点赞 辅助 ----------------
 
 def resolve_steps(raw):
-    """步数解析：off/0 → 0；15000-25000 → 区间随机；18000 → 固定；否则默认随机 15000~25000。"""
+    """步数解析：off/0 → 0；5000-15000 → 区间随机；8000 → 固定；否则默认随机 5000~15000。"""
     text = str(raw or "").strip()
     if re.match(r"^(off|0|no|false)$", text, re.I):
         return 0
@@ -406,7 +410,7 @@ def resolve_steps(raw):
         n = int(text)
         if n > 0:
             return n
-    return random.randint(15000, 25000)
+    return random.randint(5000, 15000)
 
 def encode_step_secret(steps, layers=6):
     """步数字段套 6 层 base64，解出来正好是 `{steps}_salt`（与 App 行为一致）。"""
@@ -635,7 +639,7 @@ def claim_uncollected_rewards(conf, token, account_id, bark_lines):
     - 奖励是异步入账的（任务完成后 1~3 分钟才出现在待领列表），第一轮后等 90 秒补领一轮
     - batchApply 外层 000000 不代表单项成功，必须逐项核对 success 字段
     - 任何失败都写进日志与 Bark 推送，不再静默吞掉
-    返回 (碳积分总额, 极值积分, 已领清单, 失败清单)
+    返回 (碳积分总额, 极值, 已领清单, 失败清单)
     """
     profile = get_pace(conf)
     total_val = 0
@@ -667,7 +671,7 @@ def claim_uncollected_rewards(conf, token, account_id, bark_lines):
         integral_val = data.get("integralTotalVal", 0)
         items = data.get("uncollectedVal") or []
         if round_no == 1:
-            print(f"  当前碳积分总额: {total_val}, 极值积分: {integral_val}, 待领数量: {len(items)}")
+            print(f"  当前碳积分总额: {total_val}, 极值: {integral_val}, 待领数量: {len(items)}")
 
         walk_list, integral_list, debris_list, lottery_list = [], [], [], []
         for it in items:
@@ -755,6 +759,114 @@ def claim_uncollected_rewards(conf, token, account_id, bark_lines):
             pace_sleep(profile, "claim_seven")
 
     return total_val, integral_val, claimed_items, failed_items
+
+# ---------------- 官方月度明细：极值 / 极分 分开统计 ----------------
+# 注意：极值(单位 KR，签到/能量球/七日盲盒等) 与 极分(积分，碎片合成/生日/锦鲤等) 是两个独立体系；
+# 接口、字段、单位都不同，必须分开查询、分开展示，不能合并成“极值积分”。
+
+def _fetch_official_page(conf, token, path, page_field, page_num, page_size=20):
+    res = api_call(conf, token, path, "POST", {page_field: page_num, "pageSize": page_size})
+    if str(res.get("code")) != "000000":
+        raise RuntimeError(res.get("msg") or res.get("code") or "明细查询失败")
+    data = res.get("data") or {}
+    page = data.get("page") if isinstance(data, dict) and isinstance(data.get("page"), dict) else data
+    if not isinstance(page, dict):
+        raise RuntimeError("明细响应格式异常")
+    rows = page.get("list") or []
+    if not isinstance(rows, list):
+        raise RuntimeError("明细列表格式异常")
+    total = int(page.get("total") or 0)
+    pages = int(page.get("pages") or 0)
+    return rows, total, pages
+
+
+def _official_ledger(conf, token, kind, month):
+    """拉取某一类官方月度明细（kind=extreme 极值 / points 极分），只统计本月入账（flowType=1）。"""
+    if kind == "extreme":
+        path, page_field = OFFICIAL_EXTREME_PATH, "pageNum"
+    else:
+        path, page_field = OFFICIAL_POINTS_PATH, "pageNo"
+    rows, total, pages = _fetch_official_page(conf, token, path, page_field, 1)
+    if pages > 20:
+        raise RuntimeError(f"明细页数过多（{pages}）")
+    all_rows = list(rows)
+    for n in range(2, pages + 1):
+        more, t2, p2 = _fetch_official_page(conf, token, path, page_field, n)
+        if t2 != total or p2 != pages:
+            raise RuntimeError("明细分页数据在拉取过程中发生变化")
+        all_rows.extend(more)
+    if len(all_rows) != total:
+        raise RuntimeError(f"明细条数不一致（{len(all_rows)}/{total}）")
+
+    if kind == "extreme":
+        out = {"total": 0, "active": 0, "seven": 0, "other": 0}
+    else:
+        out = {"total": 0, "fragment": 0, "birthday": 0, "koi": 0, "other": 0}
+    for row in all_rows:
+        if not isinstance(row, dict):
+            continue
+        business = str(row.get("businessTime") or "")
+        if business[:7] != month:
+            continue
+        flow = row.get("flowType")
+        if kind == "points" and isinstance(flow, dict):
+            flow = flow.get("code")
+        if str(flow) != "1":  # 只统计入账（+）
+            continue
+        try:
+            amount = int(row.get("zeekrValue" if kind == "extreme" else "integralValue"))
+        except (TypeError, ValueError):
+            continue
+        if amount < 0:
+            continue
+        out["total"] += amount
+        name = str(row.get("eventName") or "")
+        if kind == "extreme":
+            if name == "Z-Green活跃":
+                out["active"] += amount
+            elif re.search(r"(?:7天|七天|七日).*盲盒", name):
+                out["seven"] += amount
+            else:
+                out["other"] += amount
+        else:
+            if name == "集碎片赢好礼":
+                out["fragment"] += amount
+            elif name == "生日彩蛋":
+                out["birthday"] += amount
+            elif name == "锦鲤泡泡极分发放":
+                out["koi"] += amount
+            else:
+                out["other"] += amount
+    return out
+
+
+def get_official_monthly(conf, token):
+    """读取官方月度明细：极值(KR) 与 极分 分开统计；任一失败不影响另一项，不抛异常。"""
+    month = time.strftime("%Y-%m", time.gmtime(time.time() + 8 * 3600))
+    result = {"month": month, "extreme": None, "points": None, "errors": []}
+    for kind in ("extreme", "points"):
+        try:
+            result[kind] = _official_ledger(conf, token, kind, month)
+        except Exception as e:  # noqa: BLE001
+            result["errors"].append(f"{kind}: {e}")
+    return result
+
+
+def format_official_lines(official):
+    """把官方月度极值/极分格式化成两行，供日志和 Bark 分开显示。"""
+    official = official or {}
+    lines = []
+    ex = official.get("extreme")
+    pt = official.get("points")
+    if ex is not None:
+        lines.append(f"📊 本月极值（官方）：{ex.get('total', 0)} KR（活跃 {ex.get('active', 0)} · 盲盒 {ex.get('seven', 0)} · 其他 {ex.get('other', 0)}）")
+    else:
+        lines.append("⚠️ 官方极值明细未获取")
+    if pt is not None:
+        lines.append(f"📊 本月极分（官方）：{pt.get('total', 0)}（碎片 {pt.get('fragment', 0)} · 生日 {pt.get('birthday', 0)} · 锦鲤 {pt.get('koi', 0)} · 其他 {pt.get('other', 0)}）")
+    else:
+        lines.append("⚠️ 官方极分明细未获取")
+    return lines
 
 def run_checkin_tasks(conf, slot_desc="即时触发"):
     """执行每日任务；鉴权失败时发 Bark 告警并以退出码 1 结束（Actions 显示红叉）。"""
@@ -886,6 +998,15 @@ def _run_checkin_tasks(conf, slot_desc, bark_lines):
         if walk_after and not task_done(walk_after):
             print("  🔁 「步行3000步」仍未达标，补报步数...")
             sync_walk(conf, token, account_id, steps)
+
+    # 官方月度明细：极值（KR）与极分（积分）是两个独立体系，分开统计、分开显示
+    official = get_official_monthly(conf, token)
+    print(f"  [官方月度明细] {official.get('month')}（极值 / 极分 分开统计）")
+    for err in official.get("errors") or []:
+        print(f"  ⚠️ 官方明细查询异常: {err}")
+    for line in format_official_lines(official):
+        print(f"  {line}")
+        bark_lines.append(line)
 
     bark_lines.append(f"📊 账户资产: 碳积分 {total_val} | 极值 {integral_val}")
     bark_lines.append(f"⏰ 执行时间: {time.strftime('%H:%M:%S')} ({slot_desc})")
