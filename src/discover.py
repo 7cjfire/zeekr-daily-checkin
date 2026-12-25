@@ -27,6 +27,7 @@ import checkin
 USER_PAGE_PATH = "/zeekrlife-mp-integral/v2/integral/userPage"
 TASK_FLOW_PATH = "/zeekrlife-mp-mkt/toc/v1/taskFlow/page"
 TASK_REACH_PATH = "/zeekrlife-mp-mkt/toc/v1/taskProgress/taskProgressReachMsg"
+TASK_TEMPLATE_PATH = "/zeekrlife-mp-mkt/toc/v1/taskTemplate/get"
 RULE_TEXT_PATH = "/zeekrlife-mp-integral/v1/integral/open/ruleText"
 
 # 候选只读接口（来自 App 路由清单；是否可用/参数以实际返回为准；均只读）
@@ -158,6 +159,58 @@ def collect_integral_tasks(conf, token):
     }
 
 
+def collect_posting_rules(conf, token, integral):
+    """对 userPage 的 mktLimitIntegralTaskList 逐个拉 taskTemplate 规则和我的记录（只读）。"""
+    items = []
+    for lst in (integral or {}).get("lists", []):
+        if lst.get("key") == "mktLimitIntegralTaskList":
+            items = lst.get("items", [])
+            break
+    out = []
+    for item in items:
+        tid = str(item.get("id") or "")
+        rec = {
+            "id": tid,
+            "name": item.get("name") or "",
+            "rewardContent": item.get("rewardContent") or "",
+            "topic": item.get("relatedExtTopicName") or "",
+            "leftTime": item.get("leftTime"),
+            "joinUserNumb": item.get("joinUserNumb"),
+            "template": None,
+            "template_err": None,
+            "flow": None,
+            "flow_err": None,
+        }
+        try:
+            res = checkin.api_call(conf, token, TASK_TEMPLATE_PATH, "POST", {
+                "optional": {"fetchBbsInfo": True, "fetchStatisticsInfo": False},
+                "durationTimeFormat": "MM/dd HH:mm",
+                "id": tid,
+            })
+            if str(res.get("code")) == "000000":
+                rec["template"] = res.get("data") or {}
+            else:
+                rec["template_err"] = f"{res.get('code')}: {res.get('msg') or ''}"
+        except Exception as e:  # noqa: BLE001
+            rec["template_err"] = f"{type(e).__name__}: {e}"
+        try:
+            res = checkin.api_call(conf, token, TASK_FLOW_PATH, "POST", {
+                "activityRecord": "control_opinion_one",
+                "taskTemplateId": tid,
+                "optional": {"fetchTaskTemplate": True},
+                "current": 1,
+                "size": 20,
+            })
+            if str(res.get("code")) == "000000":
+                rec["flow"] = res.get("data") or {}
+            else:
+                rec["flow_err"] = f"{res.get('code')}: {res.get('msg') or ''}"
+        except Exception as e:  # noqa: BLE001
+            rec["flow_err"] = f"{type(e).__name__}: {e}"
+        out.append(rec)
+    return out
+
+
 def probe_readonly(conf, token):
     """探测候选只读接口；单个失败不影响其他。返回 [{label,path,method,code,msg,preview,ok}]。"""
     results = []
@@ -260,53 +313,98 @@ def build_report(conf, token, raw=False):
         integral = None
         lines.append(f"  ❌ 查询失败: {type(e).__name__}: {e}")
     if integral is not None:
-        lines.append(f"  当前极分余额: {integral['balance']} | 即将过期/上一笔: {integral['last']}")
+        lines.append(f"  当前极分余额: {integral['balance']} | lastIntegralValue: {integral['last']}")
         if integral.get("linkUrl"):
             lines.append(f"  积分说明: {integral['linkUrl']}")
         if integral.get("limitRuleLinkUrl"):
             lines.append(f"  发帖任务规则/记录页: {integral['limitRuleLinkUrl']}")
         for lst in integral["lists"]:
             lines.append(f"  {lst['key']}（{len(lst['items'])} 项）:")
-            for item in lst["items"]:
-                fields = []
-                for k in ("id", "ruleName", "name", "taskName", "rewardValue", "status", "showSort", "subTitle"):
-                    if k in item and item[k] not in (None, ""):
-                        fields.append(f"{k}={item[k]}")
-                lines.append("    - " + " | ".join(fields))
-                extra = {k: v for k, v in item.items() if k not in ("id", "ruleName", "name", "taskName", "rewardValue", "status", "showSort", "subTitle")}
-                if extra:
-                    lines.append("      " + _preview(extra, 500))
-        other_keys = [k for k in integral["raw"].keys() if k not in ("integralValue", "lastIntegralValue", "linkUrl", "limitRuleLinkUrl")]
+            if "Task" in lst["key"]:
+                for item in lst["items"]:
+                    fields = []
+                    for k in ("id", "ruleName", "name", "taskName", "rewardValue", "status", "showSort", "subTitle", "rewardContent", "relatedExtTopicName"):
+                        if k in item and item[k] not in (None, ""):
+                            fields.append(f"{k}={item[k]}")
+                    lines.append("    - " + " | ".join(fields))
+                    extra = {k: v for k, v in item.items() if k not in ("id", "ruleName", "name", "taskName", "rewardValue", "status", "showSort", "subTitle", "rewardContent", "relatedExtTopicName")}
+                    if extra:
+                        lines.append("      " + _preview(extra, 500))
+            else:
+                names = [str(x.get("name") or x.get("ruleName") or "?") for x in lst["items"]]
+                lines.append("    " + ", ".join(names[:12]) + ("…" if len(names) > 12 else ""))
+        list_keys = {lst["key"] for lst in integral["lists"]}
+        other_keys = [k for k in integral["raw"].keys() if k not in ("integralValue", "lastIntegralValue", "linkUrl", "limitRuleLinkUrl") and k not in list_keys]
         if other_keys:
             lines.append("  其他字段: " + _preview({k: integral["raw"].get(k) for k in other_keys}, 500))
     lines.append("")
 
-    # 3) 极分明细
+    # 3) 发帖活动规则
+    lines.append("[3] 发帖活动规则（taskTemplate/get + taskFlow；只读）")
+    if integral is None:
+        lines.append("  ⚠️ 极分账户/任务未获取，跳过发帖活动规则查询")
+    else:
+        try:
+            posting = collect_posting_rules(conf, token, integral)
+        except Exception as e:  # noqa: BLE001
+            posting = []
+            lines.append(f"  ❌ 查询失败: {type(e).__name__}: {e}")
+        if posting:
+            lines.append(f"  发现 {len(posting)} 个发帖瓜分/任务活动:")
+            for rec in posting:
+                lines.append(
+                    f"  - {rec['name']}（id={rec['id']}）| 奖励: {rec['rewardContent'] or '?'} | 话题: {rec['topic'] or '?'}"
+                    f" | 参与人数: {rec['joinUserNumb']} | 剩余: {rec['leftTime']}ms"
+                )
+                if rec.get("template_err"):
+                    lines.append(f"    ❌ 规则获取失败: {rec['template_err']}")
+                else:
+                    tpl = rec.get("template") or {}
+                    if tpl.get("reachRewardRule") is not None:
+                        lines.append(f"    奖励规则(reachRewardRule): {_preview(tpl.get('reachRewardRule'), 300)}")
+                    if tpl.get("taskLimit") is not None:
+                        lines.append(f"    发帖要求(taskLimit): {_preview(tpl.get('taskLimit'), 900)}")
+                    rest = {k: v for k, v in tpl.items() if k not in ("taskLimit", "reachRewardRule")}
+                    if rest:
+                        lines.append(f"    其他模板字段: {_preview(rest, 700)}")
+                if rec.get("flow_err"):
+                    lines.append(f"    ⚠️ 我的记录查询: {rec['flow_err']}")
+                else:
+                    flow = rec.get("flow") or {}
+                    records = flow.get("records") if isinstance(flow, dict) else None
+                    total = flow.get("total") if isinstance(flow, dict) else None
+                    lines.append(f"    我的记录: total={total} records={len(records) if isinstance(records, list) else '?'}"
+                                 + (f" | {_preview(records[:1], 400)}" if isinstance(records, list) and records else ""))
+        else:
+            lines.append("  （未发现 mktLimitIntegralTaskList 发帖活动）")
+    lines.append("")
+
+    # 4) 极分明细
     try:
         points_detail = collect_official_detail(conf, token, "points", month)
         points_err = None
     except Exception as e:  # noqa: BLE001
         points_detail = None
         points_err = f"{type(e).__name__}: {e}"
-    _print_detail(lines, f"[3] 本月极分明细（官方，{month}）", points_detail)
+    _print_detail(lines, f"[4] 本月极分明细（官方，{month}）", points_detail)
     if points_err:
         lines.append(f"  查询失败: {points_err}")
         lines.append("")
 
-    # 4) 极值明细
+    # 5) 极值明细
     try:
         extreme_detail = collect_official_detail(conf, token, "extreme", month)
         extreme_err = None
     except Exception as e:  # noqa: BLE001
         extreme_detail = None
         extreme_err = f"{type(e).__name__}: {e}"
-    _print_detail(lines, f"[4] 本月极值明细（官方，{month}）", extreme_detail)
+    _print_detail(lines, f"[5] 本月极值明细（官方，{month}）", extreme_detail)
     if extreme_err:
         lines.append(f"  查询失败: {extreme_err}")
         lines.append("")
 
-    # 5) 只读接口探测
-    lines.append("[5] 只读接口探测（活动/积分/发帖任务候选；仅查询，不执行任何报名/领取/发帖）")
+    # 6) 只读接口探测
+    lines.append("[6] 只读接口探测（活动/积分/发帖任务候选；仅查询，不执行任何报名/领取/发帖）")
     probes = probe_readonly(conf, token)
     for p in probes:
         status = "OK" if p["ok"] else "FAIL"
@@ -316,7 +414,7 @@ def build_report(conf, token, raw=False):
             lines.append(f"      data: {p['preview']}")
     lines.append("")
 
-    lines.append("[6] 说明")
+    lines.append("[7] 说明")
     lines.append("  · 以上全部为只读查询；未调用报名(sign)/领取(claim/collect/apply)/发帖(submit)/删除(delete)等接口。")
     lines.append("  · 极值(KR, zeekrValue) 与 极分(integralValue) 是两套独立账本，本报告分开展示。")
     lines.append("  · 若某活动接口返回 400/参数缺失：需在 App 打开对应页面抓包，拿到真实 URL 与请求体后再接入。")
