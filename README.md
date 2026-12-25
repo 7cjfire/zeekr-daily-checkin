@@ -13,7 +13,7 @@
   - **GitHub Actions 模式**：三时窗触发后随机等待 20~180 秒才开始；各任务按「打开页面 → 浏览 → 停留 → 操作」的节奏串行执行并随机停顿（阅读文章停留 25~70 秒、逐个领取间隔 2~6 秒、补领轮等待 75~165 秒等），更接近真人操作；可用 `PACE=fast/off` 调整。
   - **本地 `--cron` 模式**：早（07:30~08:00）、中（12:00~12:30）、晚（19:30~20:00）三时段按概率随机挑选；选中后在 30 分钟窗口内随机延时（15~1785 秒）触发；当日成功一次后锁定，其余时段静默退出。
 - **免手动配置**：自动从 JWT 动态解析用户 ID、昵称和车标头像，自动生成合法设备指纹。
-- **iOS Bark 实时推送**：打卡完成即时推送卡片消息，直观汇报获得的碎片与当前碳积分总额。
+- **Bark 实时推送（iOS / 安卓）**：支持 iOS Bark 与安卓 Accnotify（安卓版 Bark）；打卡完成即时推送，并自动按仓库尾号在标题/分组上区分账号（见下文「推送消息怎么区分」）。
 - **零依赖与多环境支持**：纯 Python 3 标准库打造，完美支持 **GitHub Actions（免费云端、零服务器）**、**OpenWrt 软路由** 及 **Linux/本地** 运行。
 
 ---
@@ -52,10 +52,28 @@ python3 src/login.py --suffix 2689 --run   # 写入 -2689，并顺手触发一�
 
 > ⚠️ Token 相当于账号密码，请勿发到群聊、截图或提交到 Git；自动化产生的 `.zeekr_token_*` 临时文件已加入 `.gitignore`。
 
-### 2. 获取 iOS Bark Key
-1. 在 iPhone 上的 App Store 下载安装 **Bark**（免费无广告）。
-2. 打开 Bark App，首页中间会显示一条专属链接（例如 `https://api.day.app/YOUR_KEY/`）。
-3. 复制其中的 `YOUR_KEY` 字符串即可。
+### 2. 配置 Bark 推送（iOS / 安卓）
+
+**iOS 用户（官方 Bark，默认模式）**
+1. 在 iPhone App Store 下载安装 **Bark**（免费无广告）；
+2. 打开 Bark，首页会显示专属链接（如 `https://api.day.app/YOUR_KEY/`）；
+3. 复制 `YOUR_KEY` 填进仓库 Secret `BARK_KEY` 即可，无需设置 `BARK_MODE`。
+
+**安卓用户（Accnotify，安卓版 Bark）** — 官方 Bark 只有 iOS，安卓需要用开源兼容实现 [Accnotify](https://github.com/trah01/Accnotify)：
+1. 从 [Accnotify Releases](https://github.com/trah01/Accnotify/releases) 下载 APK 安装（Android 8+），按 App 指引开启权限；
+2. 首页复制 **Push 链接**（形如 `https://an.trah.cn/push/你的设备密钥`）；
+3. 仓库 **Variables** 新增：`BARK_MODE=accnotify`、`BARK_SERVER=https://an.trah.cn`（自建服务器则填自己的地址）；
+4. 仓库 **Secret** `BARK_KEY` 填 Push 链接里的**设备密钥**（把整条链接粘进去也会自动提取 key）。
+
+> Accnotify 支持分组；`group` 为 `important` / `work` / `life` 时对应重要提醒 / 工作 / 生活通知渠道，其他自定义分组名作为普通分组。
+
+**推送消息怎么区分（多账号/两人共用一个设备时）**
+- 每个仓库各自配自己的 `BARK_KEY` 时，推送各发各的手机，天然不混；
+- 若共用同一个 `BARK_KEY`，脚本会自动按仓库尾号区分：
+  - 标题：`🚗 极氪日常任务已完成 · 2689`（`-1` 仓库为 `· 1`）；
+  - 分组：`极氪-2689` / `极氪-1`；主仓库或本地运行则用账号昵称 / `极氪`；
+  - 正文始终带 `👤 账号: 昵称`；
+- 想自定义：Variables 里设 `BARK_TAG`（替换标题后缀/标签，如 `爸爸`）和 `BARK_GROUP`（替换分组，如 `家庭`）。
 
 ---
 
@@ -72,6 +90,7 @@ python3 src/login.py --suffix 2689 --run   # 写入 -2689，并顺手触发一�
    - `BARK_KEY`：填入你的 Bark 专属 Key（可选，不填则不推 Bark）。
    - （可选）在 **Variables**（同一页面切到 Variables 页签）添加 `STEPS` 控制步数上报：不设置=随机 5000~15000；可填固定值（如 `9000`）、区间（如 `5000-15000`）或 `off`。
    - （可选）添加 `PACE` 控制拟人节奏：不设置=`human`（默认拟人节奏，含启动等待整轮约 3~9 分钟）；`fast`（快速，适合调试）；`off`（不等待）。
+   - （可选）安卓推送：Variables 添加 `BARK_MODE=accnotify`、`BARK_SERVER=https://an.trah.cn`；消息区分可加 `BARK_TAG` / `BARK_GROUP`（见上文「推送消息怎么区分」）。
 4. 点击仓库上方的 **Actions** 标签，点击 `I understand my workflows, go ahead and enable them` 启用工作流。
 5. （可选测试）在 Actions 列表中选择 `极氪每日日常任务`，点击右侧的 `Run workflow` 手动测试一次，手机即可收到推送。
 

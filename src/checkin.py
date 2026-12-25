@@ -204,7 +204,7 @@ def load_config():
                     pass
 
     # 2. 环境变量具有最高优先级 (覆盖本地配置，适应 GitHub Actions / Docker)
-    for env_key in ["ZEEKR_TOKEN", "BARK_KEY", "BARK_SERVER", "BARK_GROUP", "DEVICE_ID", "LOG_FILE", "STEPS", "PACE"]:
+    for env_key in ["ZEEKR_TOKEN", "BARK_KEY", "BARK_SERVER", "BARK_GROUP", "BARK_MODE", "BARK_TAG", "DEVICE_ID", "LOG_FILE", "STEPS", "PACE"]:
         if os.environ.get(env_key):
             conf[env_key] = os.environ[env_key]
 
@@ -605,25 +605,88 @@ def complete_read_task(conf, token, account_id, bark_lines, tasks=None):
         return detail_res.get("data")
     return None
 
+def resolve_bark_identity(conf, info=None):
+    """生成推送区分标识：(tag, group)。
+
+    优先级：显式 BARK_TAG / BARK_GROUP > 仓库尾号（GITHUB_REPOSITORY 中 zeekr-daily-checkin-<尾号>）> 账号昵称。
+    - 尾号仓库（-1 / -2689）：tag=尾号，group=极氪-<尾号>，多账号共用同一个 Bark Key 时也能一眼区分；
+    - 主仓库/本地：tag=账号昵称，group=极氪。
+    """
+    explicit_tag = str((conf or {}).get("BARK_TAG") or "").strip()
+    explicit_group = str((conf or {}).get("BARK_GROUP") or "").strip()
+    repo = str(os.environ.get("GITHUB_REPOSITORY") or "")
+    suffix = ""
+    marker = "zeekr-daily-checkin-"
+    if marker in repo:
+        suffix = repo.split(marker, 1)[1].strip("/")
+    if info is None:
+        token = str((conf or {}).get("ZEEKR_TOKEN") or "").strip()
+        info = parse_jwt_user_info(token) if token else {}
+    nickname = str((info or {}).get("nickname") or "极氪")
+    tag = explicit_tag or (suffix if suffix else nickname)
+    group = explicit_group or (f"极氪-{suffix}" if suffix else "极氪")
+    return tag, group
+
+def apply_bark_identity(conf, info=None):
+    """把推送区分标识写入 conf（_BARK_TAG/_BARK_GROUP），供 send_bark / 标题使用。"""
+    tag, group = resolve_bark_identity(conf, info)
+    if isinstance(conf, dict):
+        conf["_BARK_TAG"] = tag
+        conf["_BARK_GROUP"] = group
+    return tag, group
+
+def format_bark_title(conf, base):
+    """标题后追加区分标签（如「🚗 极氪日常任务已完成 · 2689」）。"""
+    tag = str((conf or {}).get("_BARK_TAG") or "").strip()
+    return f"{base} · {tag}" if tag else base
+
+def _bark_device_key(conf):
+    """取 device key；兼容用户把完整 Push 链接粘进 BARK_KEY 的情况。"""
+    key = str(conf.get("BARK_KEY") or "").strip().rstrip("/")
+    if "://" in key:
+        if "/push/" in key:
+            key = key.split("/push/", 1)[1].strip("/")
+        else:
+            key = key.rsplit("/", 1)[-1]
+    return key
+
 def send_bark(conf, title, body, avatar_url=""):
-    device_key = conf.get("BARK_KEY", "").strip()
+    """发送推送。BARK_MODE=bark(默认，iOS Bark / bark-server)；accnotify(安卓版 Bark，Accnotify)。"""
+    device_key = _bark_device_key(conf)
     if not device_key:
         return
-    url = conf.get("BARK_SERVER", "https://api.day.app").rstrip("/") + "/push"
-    payload = {
-        "device_key": device_key,
-        "title": title,
-        "body": body,
-        "group": conf.get("BARK_GROUP", "极氪"),
-        "icon": avatar_url or conf.get("BARK_ICON", DEFAULT_AVATAR),
-        "ttl": 600
-    }
-    data = json.dumps(payload).encode("utf-8")
+    mode = str(conf.get("BARK_MODE") or "bark").strip().lower()
+    is_accnotify = mode in ("accnotify", "acc", "android", "安卓")
+    if is_accnotify:
+        server = str(conf.get("BARK_SERVER") or "https://an.trah.cn").rstrip("/")
+        url = f"{server}/push/{device_key}"
+    else:
+        server = str(conf.get("BARK_SERVER") or "https://api.day.app").rstrip("/")
+        url = f"{server}/push"
+    group = conf.get("_BARK_GROUP") or conf.get("BARK_GROUP") or "极氪"
+    icon = avatar_url or conf.get("BARK_ICON", DEFAULT_AVATAR)
+    payload = {"title": title, "body": body, "group": group, "icon": icon}
+    if not is_accnotify:
+        payload["device_key"] = device_key
+        payload["ttl"] = 600
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
-            res = json.loads(resp.read().decode("utf-8"))
-            if res.get("code") == 200:
+            status = getattr(resp, "status", 200)
+            raw = resp.read().decode("utf-8", "replace")
+        try:
+            res = json.loads(raw) if raw else {}
+        except Exception:
+            res = {}
+        if is_accnotify:
+            code = res.get("code") if isinstance(res, dict) else None
+            if status in (200, 201, 204) and code in (None, 0, 200, "0", "200"):
+                print("  📲 已通过 Accnotify（安卓）发送推送通知")
+            else:
+                print(f"  ⚠️ Accnotify 推送返回: {res or raw[:200]}")
+        else:
+            if isinstance(res, dict) and res.get("code") == 200:
                 print("  📲 已通过 Bark 发送推送通知")
             else:
                 print(f"  ⚠️ Bark 推送返回: {res}")
@@ -876,12 +939,14 @@ def run_checkin_tasks(conf, slot_desc="即时触发"):
         _run_checkin_tasks(conf, slot_desc, bark_lines)
     except AuthError as e:
         reason = str(e) or "Token 已失效"
-        avatar = parse_jwt_user_info(token).get("avatar", DEFAULT_AVATAR) if token else DEFAULT_AVATAR
+        info = parse_jwt_user_info(token) if token else {}
+        avatar = info.get("avatar", DEFAULT_AVATAR)
+        apply_bark_identity(conf, info)
         print(f"  ❌ 认证失败: {reason}")
         bark_lines.append(f"❌ 认证失败: {reason}")
         bark_lines.append("⚠️ 请重新抓包更新 ZEEKR_TOKEN，或运行 python src/login.py 重新登录获取 Token")
         title = "🚨 极氪签到失败: Token 已过期" if "过期" in reason else "🚨 极氪签到失败: Token 已失效"
-        send_bark(conf, title, "\n".join(bark_lines), avatar)
+        send_bark(conf, format_bark_title(conf, title), "\n".join(bark_lines), avatar)
         sys.exit(1)
 
 def _run_checkin_tasks(conf, slot_desc, bark_lines):
@@ -904,6 +969,8 @@ def _run_checkin_tasks(conf, slot_desc, bark_lines):
 
     print(f"👤 当前车主: {nickname} (ID: {account_id[:6]}****{account_id[-4:] if len(account_id) > 10 else ''})")
     bark_lines.append(f"👤 账号: {nickname}")
+    bark_tag, bark_group = apply_bark_identity(conf, user_info)
+    print(f"  📣 推送区分: 分组={bark_group} / 标签={bark_tag}")
 
     # Token 到期提醒 / 过期直接拦截
     exp_info = token_expiry_info(token)
@@ -1013,7 +1080,7 @@ def _run_checkin_tasks(conf, slot_desc, bark_lines):
 
     # 任务总结与推送
     print("任务总结与推送...")
-    send_bark(conf, "🚗 极氪日常任务已完成", "\n".join(bark_lines), avatar)
+    send_bark(conf, format_bark_title(conf, "🚗 极氪日常任务已完成"), "\n".join(bark_lines), avatar)
 
     # 更新本地状态
     today = time.strftime("%Y-%m-%d")

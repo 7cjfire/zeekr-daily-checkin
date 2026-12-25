@@ -24,6 +24,13 @@ jobs:
         env:
           ZEEKR_TOKEN: ${{ secrets.ZEEKR_TOKEN }}
           BARK_KEY: ${{ secrets.BARK_KEY }}
+          # 推送模式：不设置=iOS Bark；accnotify=安卓版 Bark（Accnotify）
+          BARK_MODE: ${{ vars.BARK_MODE }}
+          # 自定义 Bark/Accnotify 服务器地址（不设置则 iOS 用 api.day.app、安卓用 an.trah.cn）
+          BARK_SERVER: ${{ vars.BARK_SERVER }}
+          # 多账号消息区分：不设置时按仓库尾号自动生成（标题后缀 · <尾号>、分组 极氪-<尾号>）
+          BARK_GROUP: ${{ vars.BARK_GROUP }}
+          BARK_TAG: ${{ vars.BARK_TAG }}
           # 步数上报：不设置=随机 5000~15000；可设固定值/区间/off（在仓库 Variables 里配 STEPS）
           STEPS: ${{ vars.STEPS }}
           # 拟人节奏：不设置=human（默认）；可设 fast（快速/调试）/off（不等待）
