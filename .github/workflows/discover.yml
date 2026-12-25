@@ -1,0 +1,22 @@
+name: 极氪积分活动探测（只读）
+
+on:
+  workflow_dispatch:
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+
+      - name: 配置 Python 环境
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 只读探测（任务/本月极值极分明细/活动候选接口；不领取、不报名、不发帖）
+        env:
+          ZEEKR_TOKEN: ${{ secrets.ZEEKR_TOKEN }}
+        run: |
+          python src/discover.py --raw

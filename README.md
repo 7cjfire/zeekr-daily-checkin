@@ -256,6 +256,35 @@ python src\sync_github.py --suffix 1 --no-verify            # 跳过极氪只读
 
 > 极氪有两套 token：只有 `iss=prod, aud=app`、`sub` 里带 `accountInfoDTO` 的那枚才是本脚本用的（约 1 年）；吉利中台那枚 7 天过期且签到接口不认。
 
+### 5. 活动 / 积分探测（只读，不写入）
+
+想先看看有哪些「积分活动」（发帖/答题/活动等）可以做，先跑只读探测脚本 `src/discover.py`——**只查询，不领取、不报名、不发帖、不删除**：
+
+**方式 A：GitHub Actions（推荐，不需要本地 Token）**
+
+1. 打开仓库 **Actions** → 左侧选「**极氪积分活动探测（只读）**」→ **Run workflow**；
+2. 等约 1 分钟，点开运行日志；把 `[1]~[4]` 的输出复制出来即可（也可直接发给我）；
+3. 该 workflow 用的是仓库 Secret `ZEEKR_TOKEN`，不会执行签到/领取，也不会改任何东西。
+
+**方式 B：本地运行**
+
+```powershell
+python src\discover.py                      # 交互粘贴 Token
+python src\discover.py --token-file token.txt --raw
+python src\discover.py --out discover_report.txt
+```
+
+**报告内容**：
+
+1. **当前任务列表**（`taskMsg`）：任务名/进度 + 原始 JSON，用来发现是否有「发帖/答题」等新任务；
+2. **本月极分明细**（官方账本逐条）：时间、金额、`eventName`，并按 `eventName` 汇总（例如能看出「发布文章」「每日签到」「集碎片赢好礼」各给了多少极分）；
+3. **本月极值明细**（同上，KR 口径）；
+4. **只读接口探测**：活动列表、我的活动、极分页、极值任务、社区积分等候选接口的 `code/msg/摘要`；返回 `400/参数缺失` 说明需要抓包拿真实参数；
+5. 说明与安全边界。
+
+> 说明：报告包含账号/活动/积分信息；公开仓库的 Actions 日志是公开的，介意的话可在本地运行或把仓库设为 private。
+> 发帖创建、每周答题的接口目前不在公开路由里；如果探测显示参数缺失，就需要在 App 里抓一次包确认（抓包时务必抹掉 `Authorization`）。
+
 ---
 
 ## 四、推送配置：iOS Bark / 安卓 Accnotify
@@ -503,11 +532,13 @@ python src\checkin.py --gha
 ```text
 .
 ├─ .github/workflows/checkin.yml   # Actions：三时窗定时 + 手动触发
+├─ .github/workflows/discover.yml  # Actions：只读探测（手动触发，不领取/不发帖）
 ├─ src/
 │  ├─ checkin.py                   # 主脚本：签到/步数/阅读/点赞/领取/极值极分/推送
 │  ├─ login.py                     # 手机号+验证码登录，自动写入 GitHub Secret（按尾号）
 │  ├─ github_sync.py               # GitHub 凭据读取、加密写 Secret、自动建仓推送
-│  └─ sync_github.py               # 已有 Token 按尾号补写/重试/校验
+│  ├─ sync_github.py               # 已有 Token 按尾号补写/重试/校验
+│  └─ discover.py                  # 只读探测：任务列表/极值极分明细/活动候选接口
 ├─ config.example.json             # 本地配置模板（复制为 config.json）
 ├─ zeekr.conf.example              # OpenWrt/本地 conf 模板
 ├─ install_openwrt.sh              # 上游旧版 OpenWrt 安装脚本（参考）

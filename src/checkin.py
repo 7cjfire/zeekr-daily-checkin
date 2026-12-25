@@ -843,8 +843,8 @@ def _fetch_official_page(conf, token, path, page_field, page_num, page_size=20):
     return rows, total, pages
 
 
-def _official_ledger(conf, token, kind, month):
-    """拉取某一类官方月度明细（kind=extreme 极值 / points 极分），只统计本月入账（flowType=1）。"""
+def fetch_official_rows(conf, token, kind):
+    """拉取某一类官方明细的全部行（kind=extreme 极值 / points 极分），自动分页并校验条数。"""
     if kind == "extreme":
         path, page_field = OFFICIAL_EXTREME_PATH, "pageNum"
     else:
@@ -860,6 +860,12 @@ def _official_ledger(conf, token, kind, month):
         all_rows.extend(more)
     if len(all_rows) != total:
         raise RuntimeError(f"明细条数不一致（{len(all_rows)}/{total}）")
+    return all_rows
+
+
+def _official_ledger(conf, token, kind, month):
+    """拉取某一类官方月度明细（kind=extreme 极值 / points 极分），只统计本月入账（flowType=1）。"""
+    all_rows = fetch_official_rows(conf, token, kind)
 
     if kind == "extreme":
         out = {"total": 0, "active": 0, "seven": 0, "other": 0}
