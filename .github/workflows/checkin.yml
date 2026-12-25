@@ -26,5 +26,7 @@ jobs:
           BARK_KEY: ${{ secrets.BARK_KEY }}
           # 步数上报：不设置=随机 15000~25000；可设固定值/区间/off（在仓库 Variables 里配 STEPS）
           STEPS: ${{ vars.STEPS }}
+          # 拟人节奏：不设置=human（默认）；可设 fast（快速/调试）/off（不等待）
+          PACE: ${{ vars.PACE }}
         run: |
           python src/checkin.py --gha

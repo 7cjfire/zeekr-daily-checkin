@@ -47,6 +47,73 @@ SEVEN_DAY_RECORD = "zgreen_7day_activity"
 TASK_WALK_NAME = "步行3000步"
 TASK_PRAISE_NAME = "每周点赞帖子"
 
+# 拟人节奏配置：每项为 (最小秒, 最大秒)。PACE=human 默认；fast 快速/调试；off 不等待。
+# 说明：真实用户不会在几秒内连点完所有任务，这里按「打开页面→浏览→停留→操作」的节奏拉开间隔。
+PACE_PROFILES = {
+    "human": {
+        "startup_jitter": (20, 180),          # GHA 触发后到第一个接口（模拟收到提醒后打开 App）
+        "sign_to_next": (6, 15),              # 签到后 → 查看/步数
+        "step_before": (3, 8),                # 步数上报前
+        "step_after": (3, 8),                 # 步数上报后
+        "step_to_read": (5, 12),              # 步数 → 打开文章
+        "read_track_to_detail": (2, 5),       # 打开文章 → 进入正文
+        "read_dwell": (25, 70),               # 阅读停留时间
+        "read_after_detail": (2, 5),          # 浏览评论/推荐前
+        "read_to_like": (6, 15),              # 读完 → 去社区/广场
+        "like_choose": (2, 5),                # 挑选帖子
+        "like_page": (2, 5),                  # 翻页浏览间隔
+        "like_recheck": (2, 5),               # 点赞 → 复查任务
+        "like_retry": (4, 8),                 # 换帖重试前
+        "like_fallback": (3, 6),              # 给文章兜底点赞后 → 复查
+        "before_claim": (8, 20),              # 点赞完成 → 去权益页领取
+        "claim_item": (2, 6),                 # 逐个领取能量球/极值
+        "claim_seven": (3, 7),                # 七日连签领取
+        "claim_round": (75, 165),             # 两轮领取之间（等奖励入账）
+        "after_claim": (2, 5),                # 领取后复查步行任务
+    },
+    "fast": {
+        "startup_jitter": (10, 180),
+        "sign_to_next": (2.0, 3.5),
+        "step_before": (1.2, 2.2),
+        "step_after": (1.2, 2.2),
+        "step_to_read": (0, 0),
+        "read_track_to_detail": (1.0, 1.0),
+        "read_dwell": (0, 0),
+        "read_after_detail": (1.0, 1.0),
+        "read_to_like": (1.5, 2.5),
+        "like_choose": (0, 0),
+        "like_page": (0, 0),
+        "like_recheck": (1.2, 1.8),
+        "like_retry": (1.8, 2.4),
+        "like_fallback": (1.5, 2.0),
+        "before_claim": (2.0, 3.0),
+        "claim_item": (0.8, 1.5),
+        "claim_seven": (1.0, 2.0),
+        "claim_round": (90, 90),
+        "after_claim": (0, 0),
+    },
+}
+PACE_PROFILES["off"] = {k: (0, 0) for k in PACE_PROFILES["human"]}
+
+def get_pace(conf):
+    """读取拟人节奏：PACE=human(默认)/fast/off；未知值回退 human。"""
+    name = str((conf or {}).get("PACE") or "human").strip().lower()
+    return PACE_PROFILES.get(name, PACE_PROFILES["human"])
+
+def pace_seconds(profile, key):
+    """取某个阶段本次应等待的秒数（不改 sleep，便于测试与日志）。"""
+    lo, hi = profile.get(key, (0, 0))
+    if hi <= 0:
+        return 0.0
+    return random.uniform(lo, hi)
+
+def pace_sleep(profile, key):
+    """按拟人节奏等待；返回本次实际等待秒数。"""
+    sec = pace_seconds(profile, key)
+    if sec > 0:
+        time.sleep(sec)
+    return sec
+
 def parse_jwt_user_info(token):
     """从 JWT 动态提取用户 accountId、昵称、头像、签发平台与设备 ID (无需用户手动配置)"""
     try:
@@ -133,7 +200,7 @@ def load_config():
                     pass
 
     # 2. 环境变量具有最高优先级 (覆盖本地配置，适应 GitHub Actions / Docker)
-    for env_key in ["ZEEKR_TOKEN", "BARK_KEY", "BARK_SERVER", "BARK_GROUP", "DEVICE_ID", "LOG_FILE", "STEPS"]:
+    for env_key in ["ZEEKR_TOKEN", "BARK_KEY", "BARK_SERVER", "BARK_GROUP", "DEVICE_ID", "LOG_FILE", "STEPS", "PACE"]:
         if os.environ.get(env_key):
             conf[env_key] = os.environ[env_key]
 
@@ -418,6 +485,7 @@ def like_post(conf, token, account_id, target):
 
 def like_square_post(conf, token, account_id, exclude=None):
     """在社区广场挑一条可点赞的帖子（跳过自己发的、已点过赞的、exclude 内的）；成功返回该帖。"""
+    profile = get_pace(conf)
     skip = {str(x) for x in (exclude or []) if x}
     tried = []
     for page in (1, 2, 3):
@@ -440,8 +508,11 @@ def like_square_post(conf, token, account_id, exclude=None):
             if account_id and str(it.get("accountId")) == str(account_id):
                 continue  # 自己发的帖子不点
             tried.append(pid)
+            pace_sleep(profile, "like_choose")
             if like_post(conf, token, account_id, it):
                 return it
+        if page < 3:
+            pace_sleep(profile, "like_page")
     if not tried:
         print("  ⚠️ 广场前三页没有可点赞的帖子（都已点过或都是自己的）")
     else:
@@ -455,6 +526,7 @@ def is_praise_done(conf, token):
 
 def complete_weekly_like(conf, token, account_id, bark_lines, article=None):
     """完成「每周点赞帖子」任务：广场挑帖（跳过自己/已赞，失败换帖）→ 复查；无帖时给今日文章兜底点赞。"""
+    profile = get_pace(conf)
     tasks = fetch_tasks(conf, token)
     praise = find_praise_task(tasks)
     if praise is None:
@@ -475,7 +547,7 @@ def complete_weekly_like(conf, token, account_id, bark_lines, article=None):
         if not target:
             break
         exclude.add(str(target.get("id")))
-        time.sleep(random.uniform(1.2, 1.8) if attempt == 0 else random.uniform(1.8, 2.4))
+        pace_sleep(profile, "like_recheck" if attempt == 0 else "like_retry")
         if is_praise_done(conf, token):
             done = True
             break
@@ -483,7 +555,7 @@ def complete_weekly_like(conf, token, account_id, bark_lines, article=None):
             print("  ⚠️ 已点赞但任务进度未更新，换一条帖子再试")
     if not done and article and article.get("isFabulous") == 0 and article.get("id") and article.get("accountId"):
         if like_post(conf, token, account_id, article):
-            time.sleep(random.uniform(1.5, 2.0))
+            pace_sleep(profile, "like_fallback")
             done = is_praise_done(conf, token)
     if done:
         print("  ✅ 每周点赞帖子: 已完成")
@@ -495,6 +567,7 @@ def complete_weekly_like(conf, token, account_id, bark_lines, article=None):
 
 def complete_read_task(conf, token, account_id, bark_lines, tasks=None):
     """完成阅读文章任务；返回文章详情 dict（供每周点赞兜底），未执行返回 None。"""
+    profile = get_pace(conf)
     if tasks is None:
         tasks = fetch_tasks(conf, token)
     read_task = next((t for t in tasks if t.get("name") == "阅读文章"), None)
@@ -516,10 +589,11 @@ def complete_read_task(conf, token, account_id, bark_lines, tasks=None):
         "mobileType": "iOS", "deviceId": device_id, "accountId": account_id,
         "appVersion": conf.get("APP_VERSION", "5.0.8"), "type": 1, "businessId": article_id
     })
-    time.sleep(1.0)
+    pace_sleep(profile, "read_track_to_detail")
     detail_res = api_call(conf, token, f"/zeekrlife-bbs-theme/v1/invitation/pub/detail?id={article_id}", "GET")
-    time.sleep(1.0)
+    pace_sleep(profile, "read_dwell")
     api_call(conf, token, f"/zeekrlife-bbs-theme/v1/comment/pub/list?moduleId={article_id}&moduleType=1&pageNo=1&pageSize=15", "GET")
+    pace_sleep(profile, "read_after_detail")
     api_call(conf, token, "/zeekrlife-bbs-theme/v1/invitation/pub/recommend", "POST", {"id": article_id})
     print("  ✅ 阅读文章任务已完成")
     bark_lines.append("📖 阅读文章: 已完成 (获新碎片)")
@@ -563,6 +637,7 @@ def claim_uncollected_rewards(conf, token, account_id, bark_lines):
     - 任何失败都写进日志与 Bark 推送，不再静默吞掉
     返回 (碳积分总额, 极值积分, 已领清单, 失败清单)
     """
+    profile = get_pace(conf)
     total_val = 0
     integral_val = 0
     claimed_items = []
@@ -575,8 +650,10 @@ def claim_uncollected_rewards(conf, token, account_id, bark_lines):
 
     for round_no in (1, 2):
         if round_no == 2:
-            print("  ⏳ 奖励异步入账（1~3 分钟），等待 90 秒后补领一轮...")
-            time.sleep(90)
+            wait_sec = pace_seconds(profile, "claim_round")
+            if wait_sec > 0:
+                print(f"  ⏳ 奖励异步入账（1~3 分钟），等待 {int(wait_sec)} 秒后补领一轮...")
+                time.sleep(wait_sec)
         res = api_call(conf, token, "/zeekrlife-mp-val/v1/carEnergy/getUncollectedBallsPageNew", "POST",
                        {"accountId": account_id})
         if res.get("code") != "000000":
@@ -614,7 +691,7 @@ def claim_uncollected_rewards(conf, token, account_id, bark_lines):
             else:
                 failed_items.append(f"能量球 +{val}g: {fail_reason(r)}")
                 print(f"  ❌ 能量球领取失败 (+{val}g): {fail_reason(r)}")
-            time.sleep(random.uniform(0.8, 1.5))
+            pace_sleep(profile, "claim_item")
 
         # 2) 极值球：逐个领取，参数 energyIds
         for it in integral_list:
@@ -627,7 +704,7 @@ def claim_uncollected_rewards(conf, token, account_id, bark_lines):
             else:
                 failed_items.append(f"极值 +{val}: {fail_reason(r)}")
                 print(f"  ❌ 极值领取失败 (+{val}): {fail_reason(r)}")
-            time.sleep(random.uniform(0.8, 1.5))
+            pace_sleep(profile, "claim_item")
 
         # 3) 碎片：批量提交，但逐项核对 success（外层成功不代表单项成功）
         if debris_list:
@@ -675,7 +752,7 @@ def claim_uncollected_rewards(conf, token, account_id, bark_lines):
                 why = fail_reason(payload) if isinstance(payload, dict) and payload else fail_reason(r)
                 failed_items.append(f"七日奖励({label}): {why}")
                 print(f"  ❌ 七日连签奖励领取失败（{label}）: {why}")
-            time.sleep(random.uniform(1.0, 2.0))
+            pace_sleep(profile, "claim_seven")
 
     return total_val, integral_val, claimed_items, failed_items
 
@@ -697,8 +774,10 @@ def run_checkin_tasks(conf, slot_desc="即时触发"):
 
 def _run_checkin_tasks(conf, slot_desc, bark_lines):
     start_time = time.strftime("%Y-%m-%d %H:%M:%S")
+    profile = get_pace(conf)
     print(f"\n==========================================")
     print(f"极氪 App 每日日常任务启动: {start_time} [{slot_desc}]")
+    print(f"⏱ 执行节奏: {str(conf.get('PACE') or 'human').strip().lower()}")
     print(f"==========================================")
 
     token = conf.get("ZEEKR_TOKEN", "").strip()
@@ -747,7 +826,7 @@ def _run_checkin_tasks(conf, slot_desc, bark_lines):
         print(f"  {msg}")
         bark_lines.append(msg)
 
-    time.sleep(random.uniform(2.0, 3.5))
+    pace_sleep(profile, "sign_to_next")
 
     # 拉取任务列表：供步数/阅读判断
     tasks = fetch_tasks(conf, token)
@@ -763,7 +842,7 @@ def _run_checkin_tasks(conf, slot_desc, bark_lines):
         print("  🚶 「步行3000步」今日已达标，跳过步数上报")
         bark_lines.append("🚶 步数: 今日已达标，跳过上报")
     else:
-        time.sleep(random.uniform(1.2, 2.2))
+        pace_sleep(profile, "step_before")
         walk_ok = sync_walk(conf, token, account_id, steps)
         steps_reported = True
         if walk_ok:
@@ -772,17 +851,18 @@ def _run_checkin_tasks(conf, slot_desc, bark_lines):
         else:
             print("  ⚠️ 步数上报失败（不影响后续任务）")
             bark_lines.append("🚶 步数上报失败")
-        time.sleep(random.uniform(1.2, 2.2))
+        pace_sleep(profile, "step_after")
 
     # 3. 阅读文章
+    pace_sleep(profile, "step_to_read")
     print("[3/5] 检查日常任务 (阅读文章)...")
     article = complete_read_task(conf, token, account_id, bark_lines, tasks)
-    time.sleep(random.uniform(1.5, 2.5))
+    pace_sleep(profile, "read_to_like")
 
     # 4. 每周点赞帖子
     print("[4/5] 检查每周点赞帖子任务...")
     complete_weekly_like(conf, token, account_id, bark_lines, article)
-    time.sleep(random.uniform(2.0, 3.0))
+    pace_sleep(profile, "before_claim")
 
     # 5. 检索并领取未领取权益 (能量球, 极值球, 碎片, 七日连签奖励)
     print("[5/5] 检索并领取未领取权益...")
@@ -800,6 +880,7 @@ def _run_checkin_tasks(conf, slot_desc, bark_lines):
 
     # 步数补报：若「步行3000步」仍未达标，再报一次（下一时段/次日补领延迟入账的奖励）
     if steps_reported:
+        pace_sleep(profile, "after_claim")
         tasks_after = fetch_tasks(conf, token)
         walk_after = next((t for t in tasks_after if t.get("name") == TASK_WALK_NAME), None)
         if walk_after and not task_done(walk_after):
@@ -882,10 +963,12 @@ def main():
 
     args = sys.argv[1:]
     if "--gha" in args:
-        # GitHub Actions 运行模式：轻度随机防并发延迟 (10~180 秒)
-        jitter = random.randint(10, 180)
-        print(f"[GitHub Actions] 防并发随机延迟 {jitter} 秒...")
-        time.sleep(jitter)
+        # GitHub Actions 运行模式：按拟人节奏随机等待（PACE=human 默认 20~180 秒）
+        profile = get_pace(conf)
+        jitter = pace_seconds(profile, "startup_jitter")
+        print(f"[GitHub Actions] 拟人随机等待 {int(jitter)} 秒后开始...")
+        if jitter > 0:
+            time.sleep(jitter)
         run_checkin_tasks(conf, slot_desc="GitHub Actions 云端执行")
     elif "--cron" in args:
         handle_cron_dispatch(conf)
