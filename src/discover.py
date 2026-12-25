@@ -364,7 +364,15 @@ def build_report(conf, token, raw=False):
                         lines.append(f"    奖励规则(reachRewardRule): {_preview(tpl.get('reachRewardRule'), 300)}")
                     if tpl.get("taskLimit") is not None:
                         lines.append(f"    发帖要求(taskLimit): {_preview(tpl.get('taskLimit'), 900)}")
-                    rest = {k: v for k, v in tpl.items() if k not in ("taskLimit", "reachRewardRule")}
+                    theme = tpl.get("theme") or {}
+                    for tt in theme.get("textThemes") or []:
+                        if not isinstance(tt, dict):
+                            continue
+                        nodes = tt.get("nodes") or []
+                        text = " / ".join(str(n) for n in nodes)
+                        if text:
+                            lines.append(f"    {tt.get('name') or tt.get('code') or '文本'}: {text[:1500]}")
+                    rest = {k: v for k, v in tpl.items() if k not in ("taskLimit", "reachRewardRule", "theme")}
                     if rest:
                         lines.append(f"    其他模板字段: {_preview(rest, 700)}")
                 if rec.get("flow_err"):
