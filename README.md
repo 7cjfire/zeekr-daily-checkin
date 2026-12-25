@@ -30,6 +30,23 @@
 5. 点开搜索到的任意一个请求，查看 **请求头 (Request Headers)**。
 6. 找到 `Authorization` 字段，完整复制其内容（格式为 `Bearer eyJhbGciOi...` 这一长串）。
 
+### 1.5 免抓包方式：手机号 + 短信验证码登录
+
+不想抓包的话，直接用仓库里的 `src/login.py`（纯标准库，需要本机 Python 3）：
+
+```sh
+python3 src/login.py
+```
+
+按提示输入手机号 → 输入收到的极氪短信验证码 → 终端会打印出完整的 `Bearer ...` Token。
+
+- 登录走极氪**微信小程序身份**（`toc_mini_zeekrlife`），与 App 并存，不会把手机上的极氪 App 顶下线；
+- Token 有效期约 1 年；`checkin.py` 会自动识别 Token 的签发平台并切换对应请求头，无需额外配置；
+- 直接把这个 Token 填进 GitHub Secret `ZEEKR_TOKEN`（换行/空白会被自动清洗）。
+- 也可加 `--phone 13800138000` 预先填手机号，`--out token.txt` 把 Token 写入文件（注意保密，别提交到 Git）。
+
+> ⚠️ Token 相当于账号密码，请勿发到群聊、截图或提交到 Git。
+
 ### 2. 获取 iOS Bark Key
 1. 在 iPhone 上的 App Store 下载安装 **Bark**（免费无广告）。
 2. 打开 Bark App，首页中间会显示一条专属链接（例如 `https://api.day.app/YOUR_KEY/`）。

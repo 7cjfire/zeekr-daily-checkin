@@ -24,8 +24,21 @@ BASE_URL = "https://api-gw-toc.zeekrlife.com"
 APP_SECRET = "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCz09z6e9WOcNq+nUMX8Vq1Xe2EmJxuR3XbtureDCS90dfkok"
 DEFAULT_AVATAR = "https://zeekrlife-oss.zeekrlife.com/IMAGE/1/client/default_avatar.jpeg"
 
+# 微信小程序身份（src/login.py 手机号+验证码登录签发的 Token 为 MINI 平台；
+# 实测 mp-val 服务(签到/可领取)要求请求身份与 Token 签发平台同源，否则报 000009「登录已失效」）
+H5_SIGN_SECRET = "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCz09z6e9WOcNq+nUMX8Vq1Xe2EmJxuR3XbturefioF)E(Fl"
+H5_SIGN_KEY = "H5-SIGN-SECRET-KEY"
+MINI_APP_ID = "ONEX97FB91F061405"
+MINI_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36 "
+    "MicroMessenger/7.0.20.1781(0x6700143B) NetType/WIFI "
+    "MiniProgramEnv/Windows WindowsWechat/WMPF XWEB/26514"
+)
+MINI_NONCE_CHARS = "ABCDEFGHJKMNPQRSTWXYZabcdefhijkmnprstwxyz1234567890"
+
 def parse_jwt_user_info(token):
-    """从 JWT 动态提取用户 accountId、昵称与车标头像 (无需用户手动配置)"""
+    """从 JWT 动态提取用户 accountId、昵称、头像、签发平台与设备 ID (无需用户手动配置)"""
     try:
         raw = token.replace("Bearer ", "").strip()
         parts = raw.split(".")
@@ -35,14 +48,18 @@ def parse_jwt_user_info(token):
             sub_str = payload_json.get("sub", "{}")
             sub_json = json.loads(sub_str) if isinstance(sub_str, str) else sub_str
             account_dto = sub_json.get("accountInfoDTO", {})
+            login_dto = sub_json.get("accountLoginInfoDTO", {}) or {}
             return {
                 "accountId": str(account_dto.get("accountId", "")),
                 "nickname": account_dto.get("nickname", "极氪车友"),
-                "avatar": account_dto.get("avatar", DEFAULT_AVATAR)
+                "avatar": account_dto.get("avatar", DEFAULT_AVATAR),
+                "platform": str(login_dto.get("platform") or ""),
+                "deviceId": str(login_dto.get("lastLoginDeviceId") or ""),
             }
     except Exception:
         pass
-    return {"accountId": "", "nickname": "极氪车友", "avatar": DEFAULT_AVATAR}
+    return {"accountId": "", "nickname": "极氪车友", "avatar": DEFAULT_AVATAR,
+            "platform": "", "deviceId": ""}
 
 def load_config():
     """多级配置加载：环境变量 (GitHub Actions/Docker) > config.json > zeekr.conf"""
@@ -119,11 +136,81 @@ def save_state(conf, state):
     except Exception as e:
         print(f"[WARN] 保存状态文件失败: {e}")
 
-def get_headers(conf, token, method="POST"):
+def is_mini_token(token):
+    """Token 是否由微信小程序身份签发 (JWT 里 platform == MINI)。"""
+    return parse_jwt_user_info(token).get("platform", "").upper() == "MINI"
+
+def resolve_device_id(conf, token):
+    """设备 ID：优先配置；小程序 Token 用登录时签发的 lastLoginDeviceId；其余沿用原派生方式。"""
+    device_id = conf.get("DEVICE_ID", "").strip()
+    if device_id:
+        return device_id
+    info = parse_jwt_user_info(token)
+    if info.get("platform", "").upper() == "MINI" and info.get("deviceId"):
+        return info["deviceId"]
+    # 基于 Token 自动派生固定合法的 64 位十六进制设备指纹
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+def get_mini_headers(token, device_id, method="POST", path=""):
+    """微信小程序身份请求头（对齐参照实现 yixunwl/zeekr-checkin-panel 的实测头）。
+
+    mp-val 服务(签到/可领取)校验「Token 签发平台 == 请求声明的客户端」：
+    小程序签发的 Token 必须用 toc_mini_zeekrlife / app_type=mini / platform=MINI，
+    用 H5 或 App 头会返回 000009「登录已失效」，容易被误判成 Token 过期。
+    """
+    ts = str(int(time.time() * 1000))
+    nonce = "".join(random.choice(MINI_NONCE_CHARS) for _ in range(15))
+    sign = hashlib.sha1("".join(sorted([H5_SIGN_SECRET, nonce, ts])).encode("utf-8")).hexdigest()
+    clean_path = path.split("?")[0]
+    h = {
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+        "Authorization": token,
+        "x_ca_key": H5_SIGN_KEY,
+        "x_ca_nonce": nonce,
+        "x_ca_timestamp": ts,
+        "x_ca_sign": sign,
+        "WorkspaceId": "prod",
+        "Version": "2",
+        "app_type": "mini",
+        "app_code": "toc_mini_zeekrlife",
+        "platform": "MINI",
+        "platform_h5": "",
+        "risk_platform": "h5",
+        "riskTimeStamp": ts,
+        "device_id": device_id,
+        "AppId": MINI_APP_ID,
+        "X-CORS-ONEX97FB91F061405-prod": "1",
+        "Eagleeye-Sessionid": "",
+        "Eagleeye-Traceid": "",
+        "Origin": "https://servicewechat.com",
+        "Referer": "https://servicewechat.com/wxffa33630a050f2e1/648/page-frame.html",
+        "User-Agent": MINI_UA,
+    }
+    # 参照实现只在特定接口带这两个风控/灰度头
+    if clean_path in (
+        "/zeekrlife-mp-val/v1/walkData/initDayWalkData",
+        "/zeekrlife-mp-val/v1/carEnergy/getUncollectedBallsPageNew",
+    ):
+        h["x_gray_code"] = "gray45"
+    if clean_path == "/zeekrlife-mp-mkt/toc/v1/apply/batchApply":
+        h["riskVersion"] = "1"
+    if method != "GET":
+        h["Content-Type"] = "application/json;charset=UTF-8"
+    return h
+
+def get_headers(conf, token, method="POST", path=""):
+    info = parse_jwt_user_info(token)
+    mini = info.get("platform", "").upper() == "MINI"
     device_id = conf.get("DEVICE_ID", "").strip()
     if not device_id:
-        # 基于 Token 自动派生固定合法的 64 位十六进制设备指纹
-        device_id = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        if mini and info.get("deviceId"):
+            device_id = info["deviceId"]
+        else:
+            # 基于 Token 自动派生固定合法的 64 位十六进制设备指纹
+            device_id = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    if mini:
+        return get_mini_headers(token, device_id, method, path)
 
     app_version = conf.get("APP_VERSION", "5.0.8")
     phone_version = conf.get("PHONE_VERSION", "27.3")
@@ -161,7 +248,7 @@ def get_headers(conf, token, method="POST"):
 
 def api_call(conf, token, path, method="POST", payload=None):
     url = BASE_URL + path
-    headers = get_headers(conf, token, method)
+    headers = get_headers(conf, token, method, path)
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
@@ -368,7 +455,7 @@ def run_checkin_tasks(conf, slot_desc="即时触发"):
                     if "acticleId=" in path_url:
                         article_id = path_url.split("acticleId=")[1].split("&")[0]
                     print(f"  📖 正在阅读文章 (ID: {article_id})...")
-                    device_id = conf.get("DEVICE_ID", "") or hashlib.sha256(token.encode("utf-8")).hexdigest()
+                    device_id = resolve_device_id(conf, token)
                     api_call(conf, token, "/zeekrlife-search-api/search/open/api/new/behaviorTrack", "POST", {
                         "mobileType": "iOS", "deviceId": device_id, "accountId": account_id,
                         "appVersion": conf.get("APP_VERSION", "5.0.8"), "type": 1, "businessId": article_id
