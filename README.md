@@ -66,7 +66,7 @@ python3 src/login.py
    - `ZEEKR_TOKEN`：填入抓包获取的完整 Token（包含 `Bearer ` 前缀）。
    - `BARK_KEY`：填入你的 Bark 专属 Key（可选，不填则不推 Bark）。
    - （可选）在 **Variables**（同一页面切到 Variables 页签）添加 `STEPS` 控制步数上报：不设置=随机 15000~25000；可填固定值（如 `18000`）、区间（如 `15000-25000`）或 `off`。
-   - （可选）添加 `PACE` 控制拟人节奏：不设置=`human`（默认拟人节奏，整轮约 2~7 分钟）；`fast`（快速，适合调试）；`off`（不等待）。
+   - （可选）添加 `PACE` 控制拟人节奏：不设置=`human`（默认拟人节奏，含启动等待整轮约 3~9 分钟）；`fast`（快速，适合调试）；`off`（不等待）。
 4. 点击仓库上方的 **Actions** 标签，点击 `I understand my workflows, go ahead and enable them` 启用工作流。
 5. （可选测试）在 Actions 列表中选择 `极氪每日日常任务`，点击右侧的 `Run workflow` 手动测试一次，手机即可收到推送。
 
