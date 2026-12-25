@@ -204,7 +204,7 @@ def load_config():
                     pass
 
     # 2. 环境变量具有最高优先级 (覆盖本地配置，适应 GitHub Actions / Docker)
-    for env_key in ["ZEEKR_TOKEN", "BARK_KEY", "BARK_SERVER", "BARK_GROUP", "BARK_MODE", "BARK_TAG", "DEVICE_ID", "LOG_FILE", "STEPS", "PACE"]:
+    for env_key in ["ZEEKR_TOKEN", "BARK_KEY", "BARK_SERVER", "BARK_GROUP", "BARK_MODE", "BARK_TAG", "BARK_ICON", "DEVICE_ID", "LOG_FILE", "STEPS", "PACE"]:
         if os.environ.get(env_key):
             conf[env_key] = os.environ[env_key]
 
